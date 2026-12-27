@@ -31,6 +31,7 @@ use crate::metrics::{
 };
 use crate::projection::{ProjectionExec, make_with_child, update_ordering};
 use crate::sorts::IncrementalSortIterator;
+use crate::sorts::reverse_topk::ReverseTopK;
 use crate::sorts::streaming_merge::{
     SortedSpillFile, StreamingMergeBuilder, merges_in_row_format,
 };
@@ -1987,6 +1988,37 @@ impl ExecutionPlan for SortExec {
                 let filter = unwrap_or_internal_err!(filter);
                 let runtime = context.runtime_env();
                 let batch_size = context.session_config().batch_size();
+                if let Some(reverse) =
+                    LexOrdering::new(self.expr.iter().map(PhysicalSortExpr::reverse))
+                    && self
+                        .input
+                        .equivalence_properties()
+                        .ordering_satisfy(reverse)?
+                {
+                    let spill = SpillManager::new(
+                        runtime,
+                        SpillMetrics::new(&self.metrics_set, partition),
+                        input.schema(),
+                    )
+                    .with_compression_type(context.session_config().spill_compression());
+                    let mut topk = ReverseTopK::new(fetch, batch_size, partition, spill);
+                    let metrics = BaselineMetrics::new(&self.metrics_set, partition);
+                    let input_guard =
+                        TopKInputGuard(Some(self.input_partition_readers()));
+                    return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                        self.schema(),
+                        futures::stream::once(async move {
+                            while let Some(batch) = input.next().await {
+                                topk.insert(batch?).await?;
+                            }
+                            drop(input);
+                            drop(input_guard);
+                            filter.read().mark_topk_emitted();
+                            Ok::<_, DataFusionError>(topk.finish(metrics))
+                        })
+                        .try_flatten(),
+                    )));
+                }
                 let mut topk = TopK::try_new(
                     partition,
                     input.schema(),
@@ -3308,6 +3340,57 @@ mod tests {
             "The sort should have returned all memory used back to the memory manager"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proven_reverse_topk_fits_without_disk() -> Result<()> {
+        use datafusion_execution::disk_manager::DiskManagerMode;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let ascending = PhysicalSortExpr::new(
+            Arc::new(Column::new("a", 0)),
+            SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        );
+        let mut values: Vec<_> = vec![None; 10];
+        values.extend((0..40_000i64).map(Some));
+        let batches = values
+            .chunks(256)
+            .map(|chunk| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(chunk.to_vec()))],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let input = Arc::new(
+            TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?
+                .try_with_sort_information(vec![[ascending.clone()].into()])?,
+        );
+        let sort = Arc::new(
+            SortExec::new([ascending.reverse()].into(), input).with_fetch(Some(8_000)),
+        );
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(128 * 1024, 1.0)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(256))
+                .with_runtime(Arc::clone(&runtime)),
+        );
+        let result = collect(Arc::clone(&sort) as Arc<dyn ExecutionPlan>, ctx).await?;
+        let batch = concat_batches(&schema, &result)?;
+        let actual = as_primitive_array::<Int64Type>(batch.column(0))?;
+        let expected: Vec<_> = (32_000..40_000i64).rev().collect();
+        assert_eq!(actual.values().as_ref(), expected.as_slice());
+        assert_eq!(sort.metrics().unwrap().spill_count().unwrap_or_default(), 0);
+        assert_eq!(runtime.memory_pool.reserved(), 0);
         Ok(())
     }
 
